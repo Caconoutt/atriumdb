@@ -356,11 +356,15 @@ class CohortInput(_Base):
         only narrow the global range, never widen it. Omitted entirely when the
         cohort set no bounds of its own, in which case the global range applies
         on its own.
+    :param or_window: Anchor this cohort's windows on OR events (statistics
+        only). Overrides the request's ``or_window``, so cohorts in one request
+        can compare different OR events. Omitted for admission-anchored cohorts.
     """
 
     id: int
     patients: list[PatientAdmission]
     value_range: ValueRangeMap | None = None
+    or_window: "OrWindow | None" = None
 
 class OrWindow(_Base):
     """Anchor a cohort's observation window on OR events instead of admission.
@@ -409,6 +413,10 @@ class OrWindow(_Base):
         return self
 
 
+# CohortInput names OrWindow before it is defined.
+CohortInput.model_rebuild()
+
+
 class AggregateStatisticsRequest(_Base):
     """Request body for ``POST /cohort/statistics``.
 
@@ -435,7 +443,8 @@ class AggregateStatisticsRequest(_Base):
         global bounds.
     :param or_window: Anchor windows on OR events instead of admissions; see
         :class:`OrWindow`. Each entry is then one OR case rather than one
-        admission. Omitted for admission-anchored queries.
+        admission. A cohort's own ``or_window`` overrides this one. Omitted for
+        admission-anchored queries.
     """
 
     cohorts: list[CohortInput]

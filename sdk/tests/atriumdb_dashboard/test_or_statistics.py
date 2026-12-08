@@ -174,6 +174,31 @@ def test_span_ignores_observation_window():
     assert a.or_case.requested_ns is None
 
 
+def test_cohort_or_window_overrides_request():
+    req = request({"anchor_event": "SURG_START"})
+    second = req.cohorts[0].model_copy(update={
+        "id": 2,
+        "or_window": OrWindow(from_event="SURG_START", to_event="SURG_END"),
+    })
+    req = req.model_copy(update={"cohorts": [req.cohorts[0], second]})
+    resp = compute_aggregate_statistics(StubSDK(), req, "req-3", LABELS)
+    anchor, span = resp.cohorts
+    assert anchor.patient_results[0].or_case.requested_ns == 2 * H
+    assert span.patient_results[0].or_case.requested_ns is None
+
+
+def test_cohort_without_or_window_stays_admission_anchored():
+    req = request(None)
+    second = req.cohorts[0].model_copy(update={
+        "id": 2, "or_window": OrWindow(anchor_event="SURG_START"),
+    })
+    req = req.model_copy(update={"cohorts": [req.cohorts[0], second]})
+    resp = compute_aggregate_statistics(StubSDK(), req, "req-4", LABELS)
+    icu, orc = resp.cohorts
+    assert all(r.or_case is None for r in icu.patient_results)
+    assert all(r.or_case is not None for r in orc.patient_results)
+
+
 def test_unknown_event_is_a_value_error():
     with pytest.raises(ValueError, match="Unknown OR event"):
         run({"anchor_event": "AIRWAY"})

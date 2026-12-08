@@ -83,6 +83,7 @@ from atriumdb_dashboard.schemas import (
     ExclusionReason,
     ExclusionRecord,
     OrCaseInfo,
+    OrWindow,
     PatientResult,
     ValueRange,
 )
@@ -140,20 +141,26 @@ def compute_aggregate_statistics(
 
     measure_id = resolve_measure_id(sdk, request.measure, request_id)
 
-    or_spec = None
-    if request.or_window is not None:
-        # Validated once up front so an unknown event key is a 422, not every
-        # case excluded.
-        or_spec = _or_window_spec(request)
-        validate_spec(or_spec)
-        if or_label_source is None:
-            or_label_source = SdkLabelSource(sdk)
+    # A cohort's own or_window wins over the request's. Every spec is
+    # validated up front so an unknown event key is a 422, not every case
+    # excluded.
+    or_windows = [cohort.or_window or request.or_window for cohort in request.cohorts]
+    or_specs = [
+        None if ow is None else _or_window_spec(ow, request.observation_window)
+        for ow in or_windows
+    ]
+    for spec in or_specs:
+        if spec is not None:
+            validate_spec(spec)
+    if or_label_source is None and any(or_specs):
+        or_label_source = SdkLabelSource(sdk)
 
     cohort_results: list[CohortStatistics] = [
         _process_cohort(
-            sdk, cohort, measure_id, request, request_id, or_spec, or_label_source
+            sdk, cohort, measure_id, request, request_id,
+            or_window, or_spec, or_label_source,
         )
-        for cohort in request.cohorts
+        for cohort, or_window, or_spec in zip(request.cohorts, or_windows, or_specs)
     ]
 
     _LOGGER.debug(
@@ -173,6 +180,7 @@ def _process_cohort(
     measure_id: int,
     request: AggregateStatisticsRequest,
     request_id: str,
+    or_window: OrWindow | None = None,
     or_spec: WindowSpec | None = None,
     or_label_source: ORLabelSource | None = None,
 ) -> CohortStatistics:
@@ -202,6 +210,7 @@ def _process_cohort(
             device_mappings=device_mappings,
             value_range=value_range,
             exclusions=exclusions,
+            or_window=or_window,
             spec=or_spec,
             label_source=or_label_source,
         )
@@ -400,12 +409,13 @@ _OR_REASONS: dict[ORExclusionReason, ExclusionReason] = {
 }
 
 
-def _or_window_spec(request: AggregateStatisticsRequest) -> WindowSpec:
-    """Translate the request's ``or_window`` into an ``or_events`` spec."""
-    ow = request.or_window
-    if ow.anchor_event is not None:
-        return AnchorWindow(ow.anchor_event, request.observation_window)
-    return SpanWindow(ow.from_event, ow.to_event)
+def _or_window_spec(
+    or_window: OrWindow, observation_window: int | str
+) -> WindowSpec:
+    """Translate an ``or_window`` into an ``or_events`` spec."""
+    if or_window.anchor_event is not None:
+        return AnchorWindow(or_window.anchor_event, observation_window)
+    return SpanWindow(or_window.from_event, or_window.to_event)
 
 
 def _admission_for_case(case: ORCase, admissions: list[Admission]) -> Admission | None:
@@ -433,6 +443,7 @@ def _process_or_cohort(
     device_mappings: dict[int, list[tuple[int, int, int | None]]],
     value_range: ValueRange | None,
     exclusions: list[ExclusionRecord],
+    or_window: OrWindow,
     spec: WindowSpec,
     label_source: ORLabelSource,
 ) -> CohortStatistics:
@@ -446,7 +457,6 @@ def _process_or_cohort(
     value extraction as admission-anchored entries.
     """
     cohort_id = cohort.id
-    or_window = request.or_window
     patient_results: list[PatientResult] = []
 
     patients = {
