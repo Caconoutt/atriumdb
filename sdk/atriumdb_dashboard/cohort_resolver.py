@@ -228,41 +228,63 @@ def _resolve_mrn_cohort(
 ) -> list[PatientAdmission]:
     """Validate an explicit MRN list against AtriumDB (Priority 1A).
 
-    Applies two checks in sequence, logging and silently dropping failures at
-    each stage:
+    The cohort is resolved row by row (:meth:`MrnCohort.resolved_entries`).
+    Each row names an MRN and, optionally, its own admission window and units;
+    whatever it leaves unset falls back to the cohort's ``location`` and then
+    the request's ``admission_date_range``. A request with no ``entries``
+    becomes one bare row per MRN, which resolves exactly as before rows
+    existed: any admission in the date range, in any unit.
 
-    1. **Existence check** — does the MRN exist in the ``patient`` table?
+    Checks, logging and dropping failures at each stage:
+
+    1. **Location check** — every unit named anywhere in the cohort must exist
+       in the ``unit`` table (:func:`validate_location_codes`). An unknown
+       name fails the request rather than silently dropping the rows using it.
+    2. **Existence check** — does the MRN exist in the ``patient`` table?
        Uses ``sdk.get_mrn_to_patient_id_map`` which returns only found MRNs.
-    2. **Admission range check** — does the patient have at least one
-       ``encounter`` record with ``start_time`` within ``admission_date_range``?
-       Uses :func:`~atriumdb_dashboard.queries.query_patient_encounters`
-       with no location filter (any unit counts).
+    3. **Admission check, per row** — the patient's admissions (grouped by
+       :func:`group_encounters_by_admission`) that *start* inside the row's
+       window and, when the row has a location, are in one of its units.
 
-    MRNs are normalised by stripping surrounding whitespace before either
-    check (design doc Assumption §5). No further normalisation is performed —
-    comparison is exact string match.
+    Encounters are fetched in one query spanning every row's window and each
+    row then picks its own admissions, so a cohort of N rows is one query, not
+    N. A patient on several rows (two surgeries, say) keeps the admissions of
+    all of them, each once.
+
+    MRNs are normalised by stripping surrounding whitespace (design doc
+    Assumption §5); comparison is otherwise an exact string match.
 
     :param sdk: AtriumSDK instance in direct-DB mode.
     :param cohort: The :class:`~atriumdb_dashboard.schemas.MrnCohort` to
-        validate, containing the ``id`` and ``mrnList``.
-    :param admission_date_range: Inclusive window (epoch nanoseconds). An MRN
-        must have an encounter with ``start_time`` in ``[start, end]``.
+        resolve.
+    :param admission_date_range: Inclusive window (epoch nanoseconds) for rows
+        that carry no window of their own.
     :param request_id: Attached to log messages to allow correlation across
         log lines for the same request.
-    :return: List of :class:`~atriumdb_dashboard.schemas.PatientAdmission` for
-        MRNs that passed both checks. Each entry contains all qualifying
-        admission timestamps (sorted ascending) for that patient within the
-        date range. May be empty if no MRNs in the input passed.
+    :return: One :class:`~atriumdb_dashboard.schemas.PatientAdmission` per
+        patient with at least one matching row, its admissions sorted
+        ascending. May be empty.
+    :raises UnknownLocationError: If a named unit has no ``unit`` row.
     """
-    # Step 0 — normalise (trim whitespace per Assumption §5)
-    mrn_input = [m.strip() for m in cohort.mrn_list]
+    # Step 0 — normalise each row and fill in its fallbacks
+    rows: list[tuple[str, AdmissionDateRange, list[str] | None]] = [
+        (
+            entry.mrn.strip(),
+            entry.admission_window or admission_date_range,
+            entry.location if entry.location is not None else cohort.location,
+        )
+        for entry in cohort.resolved_entries()
+    ]
 
-    # Step 1 — existence check
+    # Step 1 — every unit the cohort names must exist
+    named_units = list(dict.fromkeys(u for _, _, units in rows if units for u in units))
+    validate_location_codes(sdk, named_units or None)
+
+    # Step 2 — existence check
+    mrn_input = list(dict.fromkeys(mrn for mrn, _, _ in rows))
     mrn_to_pid: dict[str, int] = sdk.get_mrn_to_patient_id_map(mrn_list=mrn_input)
 
-    recognised = [m for m in mrn_input if m in mrn_to_pid]
     unrecognised = [m for m in mrn_input if m not in mrn_to_pid]
-
     if unrecognised:
         _LOGGER.warning(
             "[%s] MRN Cohort Definition — cohort %r: MRNs not found in AtriumDB: %s",
@@ -271,7 +293,8 @@ def _resolve_mrn_cohort(
             unrecognised,
         )
 
-    if not recognised:
+    known_rows = [row for row in rows if row[0] in mrn_to_pid]
+    if not known_rows:
         _LOGGER.debug(
             "[%s] MRN Cohort Definition — cohort %r: included patient_ids=[]; "
             "excluded no_admission_in_range patient_ids=[]; not_found_count=%s",
@@ -281,63 +304,69 @@ def _resolve_mrn_cohort(
         )
         return []
 
-    # Step 2 — admission range check (no location filter: any unit qualifies)
-    patient_id_to_mrn = {
-        pid: mrn for mrn, pid in mrn_to_pid.items() if mrn in recognised
-    }
-
+    # Step 3 — one query over the span of every row's window; no location
+    # filter in SQL, since rows may name different units
+    patient_id_to_mrn = {mrn_to_pid[m]: m for m, _, _ in known_rows}
     encounter_rows = query_patient_encounters(
         sdk,
-        patient_id_list=list(patient_id_to_mrn.keys()),
-        admit_start_ns=admission_date_range.start,
-        admit_end_ns=admission_date_range.end,
+        patient_id_list=list(patient_id_to_mrn),
+        admit_start_ns=min(window.start for _, window, _ in known_rows),
+        admit_end_ns=max(window.end for _, window, _ in known_rows),
     )
+    admissions_by_patient: dict[int, list[tuple[tuple, dict]]] = {}
+    for key, record in group_encounters_by_admission(encounter_rows).items():
+        admissions_by_patient.setdefault(record["patient_id"], []).append((key, record))
 
-    admission_records = group_encounters_by_admission(encounter_rows)
+    # Each row picks its own admissions. Keyed by the grouping key so an
+    # admission matched by two rows is reported once.
+    patient_admissions: dict[int, dict[tuple, Admission]] = {}
+    unmatched: list[tuple[str, AdmissionDateRange, list[str] | None]] = []
+    for mrn, window, units in known_rows:
+        pid = mrn_to_pid[mrn]
+        matched = [
+            (key, record)
+            for key, record in admissions_by_patient.get(pid, [])
+            if window.start <= record["admit_time_ns"] <= window.end
+            and (units is None or record["unit_name"] in units)
+        ]
+        if not matched:
+            unmatched.append((mrn, window, units))
+            continue
+        chosen = patient_admissions.setdefault(pid, {})
+        for key, record in matched:
+            chosen[key] = _to_admission(record)
 
-    # Collect all qualifying admissions per patient, each carrying its location
-    patient_admissions: dict[int, list[Admission]] = {}
-    for record in admission_records.values():
-        patient_admissions.setdefault(record["patient_id"], []).append(
-            _to_admission(record)
-        )
-
-    mrns_with_admission = {
-        patient_id_to_mrn[pid] for pid in patient_admissions
-    }
-
-    no_admission_in_range = [m for m in recognised if m not in mrns_with_admission]
-    if no_admission_in_range:
+    if unmatched:
         _LOGGER.warning(
-            "[%s] MRN Cohort Definition — cohort %r: MRNs with no encounter in "
-            "date range [%s, %s]: %s",
+            "[%s] MRN Cohort Definition — cohort %r: %d row(s) matched no "
+            "admission (mrn, window, units): %s",
             request_id,
             cohort.id,
-            admission_date_range.start,
-            admission_date_range.end,
-            no_admission_in_range,
+            len(unmatched),
+            [(m, w.start, w.end, u) for m, w, u in unmatched],
         )
 
     # Logged by patient_id so the trace can be matched against the
     # time-series debug lines without exposing MRNs. Unrecognised MRNs have no
     # patient row, hence no patient_id, so only their count is recorded.
     if _LOGGER.isEnabledFor(logging.DEBUG):
+        unmatched_pids = {mrn_to_pid[m] for m, _, _ in unmatched} - set(patient_admissions)
         _LOGGER.debug(
             "[%s] MRN Cohort Definition — cohort %r: included patient_ids=%s; "
             "excluded no_admission_in_range patient_ids=%s; not_found_count=%s",
             request_id,
             cohort.id,
             sorted(patient_admissions),
-            sorted(mrn_to_pid[m] for m in no_admission_in_range),
+            sorted(unmatched_pids),
             len(unrecognised),
         )
 
     return [
         PatientAdmission(
             mrn=patient_id_to_mrn[pid],
-            admissions=sorted(admissions, key=lambda a: a.admission_ns),
+            admissions=sorted(chosen.values(), key=lambda a: a.admission_ns),
         )
-        for pid, admissions in patient_admissions.items()
+        for pid, chosen in patient_admissions.items()
     ]
 
 

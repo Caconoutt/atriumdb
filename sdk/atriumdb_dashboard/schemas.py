@@ -142,17 +142,72 @@ class AgeBand(_Base):
         return self
 
 
+class MrnEntry(_Base):
+    """One row of an MRN cohort: a patient, and optionally which admission.
+
+    Researchers usually know *which* stay they want — "the admission on the day
+    of the liver transplant" — not just the patient. An entry narrows that one
+    row; anything it leaves unset falls back to the cohort and then the request.
+
+    :param mrn: The patient's medical record number.
+    :param admission_window: This row's own window, in epoch nanoseconds; an
+        admission qualifies when it starts inside it. ``None`` uses the
+        request's ``admission_date_range``. The caller turns "this date, plus or
+        minus N days" into a window, so the tolerance never reaches AtriumDB.
+    :param location: This row's unit names. ``None`` uses the cohort's
+        ``location``. An empty list is rejected: it would read as "no filter"
+        while looking like "no units".
+    """
+
+    mrn: str
+    admission_window: AdmissionDateRange | None = None
+    location: list[str] | None = None
+
+    @field_validator("location")
+    @classmethod
+    def _location_not_empty(cls, value: list[str] | None) -> list[str] | None:
+        """Reject ``[]``; ``None`` is how a row says "use the cohort's location"."""
+        if value is not None and not value:
+            raise ValueError("location must be null or name at least one unit.")
+        return value
+
+
 class MrnCohort(_Base):
     """A cohort defined by an explicit list of MRNs (Priority 1A).
 
-    Each MRN in ``mrn_list`` is validated against AtriumDB: it must both exist
-    in the ``patient`` table and have at least one ``encounter`` record within
-    the request's ``admission_date_range``. MRNs that fail either check are
-    silently excluded and logged server-side.
+    Each MRN is validated against AtriumDB: it must exist in the ``patient``
+    table and have at least one admission that starts in its window and, when
+    a location is given, is in one of those units. MRNs that fail are excluded
+    and logged server-side.
+
+    :param id: Caller-assigned cohort identifier returned unchanged.
+    :param mrn_list: The cohort's MRNs. Used on its own when ``entries`` is
+        absent, which is how every request before per-row dates looked.
+    :param location: Unit names applied to every row that sets none of its
+        own. ``None`` means any unit, as before this field existed.
+    :param entries: One per uploaded row, each with an optional window and
+        location. When present it replaces ``mrn_list`` for resolution, and a
+        patient listed on several rows keeps the admissions of all of them.
     """
 
     id: str
     mrn_list: list[str]
+    location: list[str] | None = None
+    entries: list[MrnEntry] | None = None
+
+    @field_validator("location")
+    @classmethod
+    def _location_not_empty(cls, value: list[str] | None) -> list[str] | None:
+        """Reject ``[]`` for the same reason as :class:`MrnEntry`."""
+        if value is not None and not value:
+            raise ValueError("location must be null or name at least one unit.")
+        return value
+
+    def resolved_entries(self) -> list[MrnEntry]:
+        """The rows to resolve: ``entries`` if given, else one bare row per MRN."""
+        if self.entries is not None:
+            return self.entries
+        return [MrnEntry(mrn=m) for m in self.mrn_list]
 
 
 class DemographicCohort(_Base):
@@ -219,7 +274,8 @@ class CohortDefinitionRequest(_Base):
 
     :param type: ``"mrn"`` → 1A; ``"demographic"`` → 1B.
     :param admission_date_range: Applies to both routes. In 1A it defines the
-        window an MRN must have an admission in. In 1B it both scopes the
+        window an MRN must have an admission in, for every row that does not
+        carry its own ``admissionWindow``. In 1B it both scopes the
         candidate encounter pool and provides the per-patient ``admit_time_ns``
         anchor needed to compute age-at-admission correctly.
     :param cohorts: One or more cohort definitions, all of the type indicated

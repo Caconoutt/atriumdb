@@ -98,7 +98,8 @@ dependency, safe to import anywhere.
 | `Admission` | One qualifying admission: `admissionNs`, `dischargeNs` (nullable), `location` (nullable) |
 | `PatientAdmission` | `mrn` + `admissions`: all that patient's qualifying admissions, ascending by `admissionNs` |
 | `AgeBand` | `startMonths`/`endMonths` half-open age range in completed calendar months (`year * 12 + month`) |
-| `MrnCohort` | `id` + `mrnList` for 1A requests |
+| `MrnEntry` | One row of an MRN cohort: `mrn` + optional `admissionWindow` (epoch ns) and `location` (unit names). Unset fields fall back to the cohort, then the request |
+| `MrnCohort` | `id` + `mrnList` for 1A requests, plus optional `location` (applies to rows that set none; `null` = any unit) and `entries` (one `MrnEntry` per row; when absent, one bare row per MRN) |
 | `DemographicCohort` | `id` + optional `age`, `sex`, `location`, `valueRange` for 1B |
 | `CohortDefinitionRequest` | Top-level request: `type` (`"mrn"`/`"demographic"`), `admissionDateRange`, `cohorts` |
 | `ResolvedCohort` | `id` + `patients`: list of `PatientAdmission` |
@@ -307,13 +308,19 @@ with no qualifying patients is still returned, with an empty `patients` list.
 
 **1A — `_resolve_mrn_cohort`** → `list[PatientAdmission]`
 
+The cohort is resolved row by row (`MrnCohort.resolved_entries()`). Each row's window is its own
+`admissionWindow` or else the request's `admissionDateRange`; its units are its own `location`, or
+else the cohort's, or else none (any unit). A request without `entries` is one bare row per MRN and
+resolves exactly as before rows existed.
+
 | Step | Action |
 |---|---|
-| 0 | Normalise: `m.strip()` for each MRN |
-| 1 | `sdk.get_mrn_to_patient_id_map(mrn_list=...)` — absent MRNs logged (with cohort id) and dropped |
-| 2 | `query_patient_encounters(sdk, patient_id_list=..., admit_start_ns=..., admit_end_ns=...)` — no location filter, any unit qualifies |
-| 2b | `group_encounters_by_admission(...)` — patients with no in-window encounter logged and dropped |
-| 3 | Return one `PatientAdmission` per surviving patient, carrying every qualifying admission sorted by `admission_ns` |
+| 0 | Normalise: `m.strip()` for each MRN; fill each row's window and units from the fallbacks |
+| 1 | `validate_location_codes(sdk, ...)` on every unit any row names — an unknown unit raises `UnknownLocationError` (422) |
+| 2 | `sdk.get_mrn_to_patient_id_map(mrn_list=...)` — absent MRNs logged (with cohort id) and dropped |
+| 3 | One `query_patient_encounters(sdk, patient_id_list=..., admit_start_ns=..., admit_end_ns=...)` over the span of every row's window, no location filter in SQL; then `group_encounters_by_admission(...)` |
+| 3b | Each row keeps the admissions that **start** inside its window and, if it has units, are in one of them. Rows matching nothing are logged; a patient on several rows keeps each matched admission once |
+| 4 | Return one `PatientAdmission` per patient with a matching row, carrying its admissions sorted by `admission_ns` |
 
 **1B — `_resolve_demographic_cohort`** → `list[PatientAdmission]`
 
@@ -465,6 +472,7 @@ outside the window.
 | Scenario | What it verifies |
 |---|---|
 | 1A MRN cohort | Valid MRNs with in-window encounters pass; unknown MRN excluded; MRN with out-of-window encounter excluded |
+| 1A MRN rows (`test_mrn_cohort_rows`) | A row's date window picks one visit out of several; cohort and row locations narrow it, the row's winning; two rows keep both stays once; admissions must start in the window; unknown units and empty location lists are rejected; local and API results agree |
 | 1B location filter | Only patients with in-window encounters in ICU returned |
 | 1B sex filter | Only patients matching requested gender returned |
 | 1B age filter | Only patients whose age at admission falls in the requested band returned |
