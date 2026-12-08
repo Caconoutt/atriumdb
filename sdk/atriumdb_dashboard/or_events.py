@@ -111,6 +111,44 @@ OR_EVENT_CATALOGUE: dict[str, EventRef] = {
 }
 
 
+#: Display names for the event buttons, keyed like the catalogue.
+OR_EVENT_DISPLAY: dict[str, str] = {
+    "ANES_START": "Anaesthesia start",
+    "ANES_END": "Anaesthesia end",
+    "SURG_START": "Surgery start",
+    "SURG_END": "Surgery end",
+}
+
+
+def list_or_events(
+    sdk: "AtriumSDK | None" = None,
+    catalogue: dict[str, EventRef] = OR_EVENT_CATALOGUE,
+) -> dict:
+    """The event list behind ``GET /cohorts/or-events``.
+
+    ``available`` says whether the dataset has any OR vocabulary at all, so
+    the UI can explain an empty OR query instead of showing zero results.
+    Label names stay server-side: the client gets keys and display names only.
+
+    :param sdk: AtriumSDK in direct-DB mode; ``None`` skips the dataset check.
+    :return: ``{"available": bool | None, "events": [{"key", "label", "edge"}]}``.
+    """
+    available = None
+    if sdk is not None:
+        available = sdk.get_label_name_id(OR_EVENT_ROOT) is not None
+    return {
+        "available": available,
+        "events": [
+            {
+                "key": key,
+                "label": OR_EVENT_DISPLAY.get(key, key),
+                "edge": ref.edge.value,
+            }
+            for key, ref in catalogue.items()
+        ],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
