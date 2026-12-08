@@ -41,7 +41,7 @@ from atriumdb_dashboard.queries import (
 )
 from atriumdb_dashboard.schemas import (
     AdmissionDateRange, AgeBand, CohortDefinitionRequest,
-    DemographicCohort, MrnCohort,
+    DemographicCohort, MrnCohort, MrnEntry,
 )
 from tests.mock_api.app import app
 
@@ -51,6 +51,9 @@ mount_dashboard(app)
 
 DB_NAME = 'dashboard_api_test'
 SQLITE_DATASET_PATH = Path(__file__).parent.parent / "test_datasets" / f"sqlite_{DB_NAME}"
+
+DB_NAME_ROWS = 'dashboard_api_mrn_rows_test'
+SQLITE_DATASET_PATH_ROWS = Path(__file__).parent.parent / "test_datasets" / f"sqlite_{DB_NAME_ROWS}"
 
 DB_NAME_HOURS = 'dashboard_api_hours_test'
 SQLITE_DATASET_PATH_HOURS = Path(__file__).parent.parent / "test_datasets" / f"sqlite_{DB_NAME_HOURS}"
@@ -512,6 +515,128 @@ def _test_invalid_input_is_rejected(sdk, date_range):
                 CohortDefinitionRequest.model_validate(valid_body),
                 request_id=blank,
             )
+
+
+def test_mrn_cohort_rows():
+    shutil.rmtree(SQLITE_DATASET_PATH_ROWS, ignore_errors=True)
+    _test_mrn_cohort_rows('sqlite', SQLITE_DATASET_PATH_ROWS, None)
+
+
+def _test_mrn_cohort_rows(db_type, dataset_location, connection_params):
+    """MRN cohorts resolved row by row: a date window and units per row.
+
+    The liver-transplant case from the clinical team: a patient with two ICU
+    stays early in October and a surgery visit on Oct 22 (OR, then ICU in the
+    same visit). A wide date range picks up every stay; a row with the surgery
+    date picks only that visit, and a location narrows it to one unit.
+    """
+    sdk = AtriumSDK.create_dataset(
+        dataset_location=dataset_location, database_type=db_type, connection_params=connection_params)
+    app.dependency_overrides[get_sdk_instance] = lambda: sdk
+    api_sdk = AtriumSDK(metadata_connection_type="api", api_url=BASE_URL, validate_token=False)
+    api_sdk.token_expiry = time.time() + 1_000_000
+
+    def ns(month, day, hour=0):
+        return int(datetime.datetime(2026, month, day, hour, tzinfo=datetime.timezone.utc).timestamp()) * 10**9
+
+    def window(month, day, days=1):
+        """The whole calendar day ``day`` plus or minus ``days`` days."""
+        return AdmissionDateRange(start=ns(month, day) - days * 86_400 * 10**9,
+                                  end=ns(month, day) + (days + 1) * 86_400 * 10**9 - 1)
+
+    institution_id = sdk.sql_handler.insert_institution("Test Hospital")
+    icu_bed = sdk.sql_handler.insert_bed(sdk.sql_handler.insert_unit(institution_id, "ICU", "icu"), "ICU 1")
+    or_bed = sdk.sql_handler.insert_bed(sdk.sql_handler.insert_unit(institution_id, "OR", "or"), "OR 1")
+
+    liver = sdk.insert_patient(mrn="MRN101", gender="F", dob=ns(1, 1) - 10 * 365 * 86_400 * 10**9)
+    sdk.insert_encounter(patient_id=liver, bed_id=icu_bed, start_time=ns(10, 1, 9), end_time=ns(10, 3), visit_number="V1")
+    sdk.insert_encounter(patient_id=liver, bed_id=icu_bed, start_time=ns(10, 5, 9), end_time=ns(10, 8), visit_number="V2")
+    sdk.insert_encounter(patient_id=liver, bed_id=or_bed, start_time=ns(10, 22, 8), end_time=ns(10, 22, 14), visit_number="V3")
+    sdk.insert_encounter(patient_id=liver, bed_id=icu_bed, start_time=ns(10, 22, 14), end_time=ns(10, 30), visit_number="V3")
+    other = sdk.insert_patient(mrn="MRN102", gender="M", dob=ns(1, 1) - 5 * 365 * 86_400 * 10**9)
+    sdk.insert_encounter(patient_id=other, bed_id=icu_bed, start_time=ns(10, 10, 9), end_time=ns(10, 12), visit_number="V4")
+
+    wide = AdmissionDateRange(start=ns(1, 1), end=ns(12, 31))
+
+    def resolve(cohort, label):
+        """Resolve locally and through the API; both must agree."""
+        request = CohortDefinitionRequest(type="mrn", admission_date_range=wide, cohorts=[cohort])
+        local = resolve_cohort(sdk, request, request_id=f"{label}-local")
+        remote = resolve_cohort(api_sdk, request, request_id=f"{label}-api")
+        assert local.cohorts == remote.cohorts, label
+        return {
+            p.mrn: [(a.admission_ns, a.location) for a in p.admissions]
+            for p in local.cohorts[0].patients
+        }
+
+    every_stay = [(ns(10, 1, 9), "ICU"), (ns(10, 5, 9), "ICU"), (ns(10, 22, 8), "OR"), (ns(10, 22, 14), "ICU")]
+
+    # No rows: one bare row per MRN, so every admission in the range, any unit — as before.
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101", "MRN102"]), "legacy") == {
+        "MRN101": every_stay, "MRN102": [(ns(10, 10, 9), "ICU")]}
+
+    # The surgery date, plus or minus a day: only the surgery visit, both its units.
+    surgery_row = MrnEntry(mrn="MRN101", admission_window=window(10, 22))
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101"], entries=[surgery_row]), "date") == {
+        "MRN101": [(ns(10, 22, 8), "OR"), (ns(10, 22, 14), "ICU")]}
+
+    # The cohort's location narrows every row that sets none.
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101"], location=["ICU"], entries=[surgery_row]),
+                   "cohort-location") == {"MRN101": [(ns(10, 22, 14), "ICU")]}
+
+    # A row's own location wins over the cohort's.
+    or_row = MrnEntry(mrn="MRN101", admission_window=window(10, 22), location=["OR"])
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101"], location=["ICU"], entries=[or_row]),
+                   "row-location") == {"MRN101": [(ns(10, 22, 8), "OR")]}
+
+    # A patient on two rows keeps both stays; a repeated row adds nothing.
+    first_stay = MrnEntry(mrn="MRN101", admission_window=window(10, 1))
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101"], location=["ICU"],
+                             entries=[first_stay, surgery_row, surgery_row]), "two-rows") == {
+        "MRN101": [(ns(10, 1, 9), "ICU"), (ns(10, 22, 14), "ICU")]}
+
+    # A zero-day tolerance is the calendar day alone: Oct 2 misses the Oct 1 admission.
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101"],
+                             entries=[MrnEntry(mrn="MRN101", admission_window=window(10, 2, days=0))]),
+                   "no-match") == {}
+
+    # Rows without a window use the request's range; rows mix freely.
+    mixed = [MrnEntry(mrn="MRN101", admission_window=window(10, 5)), MrnEntry(mrn="MRN102")]
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101", "MRN102"], entries=mixed), "mixed") == {
+        "MRN101": [(ns(10, 5, 9), "ICU")], "MRN102": [(ns(10, 10, 9), "ICU")]}
+
+    # An admission must *start* in the window: the ICU stay that began Oct 22
+    # is not picked by a date during it.
+    assert resolve(MrnCohort(id="1", mrn_list=["MRN101"],
+                             entries=[MrnEntry(mrn="MRN101", admission_window=window(10, 27))]),
+                   "start-only") == {}
+
+    # An unknown unit fails the request, whether named by a row or the cohort.
+    for cohort in (
+        MrnCohort(id="1", mrn_list=["MRN101"], entries=[MrnEntry(mrn="MRN101", location=["WARD_9"])]),
+        MrnCohort(id="1", mrn_list=["MRN101"], location=["WARD_9"]),
+    ):
+        with pytest.raises(UnknownLocationError, match="WARD_9"):
+            resolve_cohort(sdk, CohortDefinitionRequest(type="mrn", admission_date_range=wide, cohorts=[cohort]),
+                           request_id="unknown-unit")
+
+    # An empty location list is rejected rather than read as "any unit".
+    with pytest.raises(ValidationError):
+        MrnEntry(mrn="MRN101", location=[])
+    with pytest.raises(ValidationError):
+        MrnCohort(id="1", mrn_list=["MRN101"], location=[])
+
+    # Over the wire, rows parse as an MRN cohort, never as a demographic one.
+    parsed = CohortDefinitionRequest.model_validate({
+        "type": "mrn",
+        "admissionDateRange": {"start": wide.start, "end": wide.end},
+        "cohorts": [{"id": "1", "mrnList": ["MRN101"], "location": ["ICU"],
+                     "entries": [{"mrn": "MRN101", "admissionWindow": {"start": 1, "end": 2}}]}],
+    })
+    assert isinstance(parsed.cohorts[0], MrnCohort)
+    assert parsed.cohorts[0].entries[0].admission_window.end == 2
+
+    api_sdk.close()
 
 
 def test_api_measure_total_hours():
