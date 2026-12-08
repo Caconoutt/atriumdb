@@ -103,11 +103,15 @@ class EventRef:
 #: sees the keys; label names stay server-side. Placeholder names (see module
 #: docstring). Events the OR data may add later (intubation, procedure,
 #: in-room / out-of-room) are new rows here.
+#:
+#: Listed in the order the events happen in a case: the query builder orders
+#: a two-event span by this list, so "surgery end + surgery start" still
+#: means start -> end. Keep new rows in chronological position.
 OR_EVENT_CATALOGUE: dict[str, EventRef] = {
     "ANES_START": EventRef("Anaesthesia", Edge.START),
-    "ANES_END": EventRef("Anaesthesia", Edge.END),
     "SURG_START": EventRef("Surgery", Edge.START),
     "SURG_END": EventRef("Surgery", Edge.END),
+    "ANES_END": EventRef("Anaesthesia", Edge.END),
 }
 
 
