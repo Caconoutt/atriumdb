@@ -299,6 +299,14 @@ class ExclusionReason(str, Enum):
     # window to. Also reached when the measure's data only begins later in the
     # stay than one window from every mapping's start.
     NO_DEVICE_DATA = "no_device_data"
+    # OR-event windows (``AggregateStatisticsRequest.or_window``); see
+    # :class:`atriumdb_dashboard.or_events.ORExclusionReason` for each meaning.
+    # An admission with no OR case at all is reported as ``or_event_absent``.
+    OR_EVENT_ABSENT = "or_event_absent"
+    OR_ANCHOR_INFERRED = "or_anchor_inferred"
+    OR_SPAN_OUT_OF_ORDER = "or_span_out_of_order"
+    OR_WINDOW_TRUNCATED = "or_window_truncated"
+    OR_OPEN_ENCOUNTER = "or_open_encounter"
 
 class ValueRange(_Base):
     """Signal value bounds applied during retrieval.
@@ -348,11 +356,66 @@ class CohortInput(_Base):
         only narrow the global range, never widen it. Omitted entirely when the
         cohort set no bounds of its own, in which case the global range applies
         on its own.
+    :param or_window: Anchor this cohort's windows on OR events (statistics
+        only). Overrides the request's ``or_window``, so cohorts in one request
+        can compare different OR events. Omitted for admission-anchored cohorts.
     """
 
     id: int
     patients: list[PatientAdmission]
     value_range: ValueRangeMap | None = None
+    or_window: "OrWindow | None" = None
+
+class OrWindow(_Base):
+    """Anchor a cohort's observation window on OR events instead of admission.
+
+    Exactly one form is given:
+
+    * **Anchor** — ``anchor_event`` set: the window starts at that event and
+      runs for the request's ``observation_window`` (``"all_time"`` runs to the
+      end of the OR stay).
+    * **Span** — ``from_event`` and ``to_event`` set: the window runs between
+      the two events and the request's ``observation_window`` is ignored.
+
+    Event keys are the dashboard's stable keys (``"SURG_START"`` ...), listed
+    by ``GET /cohorts/or-events``; label names never reach the client. Every
+    window is clipped to the OR ``device_patient`` stay it belongs to.
+
+    :param anchor_event: Event key for the anchor form.
+    :param from_event: Event key starting the span form.
+    :param to_event: Event key ending the span form.
+    :param include_inferred: Allow boundaries the ingest inferred from the
+        encounter edge (rather than recorded) as anchors. Off by default.
+    :param min_window_fraction: Least share of a fixed-length window that must
+        survive clipping; ``None`` keeps any non-empty clipped window.
+    """
+
+    anchor_event: str | None = None
+    from_event: str | None = None
+    to_event: str | None = None
+    include_inferred: bool = False
+    min_window_fraction: float | None = None
+
+    @model_validator(mode="after")
+    def _one_form(self) -> "OrWindow":
+        anchor = self.anchor_event is not None
+        span = self.from_event is not None or self.to_event is not None
+        if anchor == span:
+            raise ValueError(
+                "orWindow needs either anchorEvent, or both fromEvent and toEvent."
+            )
+        if span and (self.from_event is None or self.to_event is None):
+            raise ValueError("A span orWindow needs both fromEvent and toEvent.")
+        if self.min_window_fraction is not None and not (
+            0.0 <= self.min_window_fraction <= 1.0
+        ):
+            raise ValueError("minWindowFraction must be within [0, 1].")
+        return self
+
+
+# CohortInput names OrWindow before it is defined.
+CohortInput.model_rebuild()
+
 
 class AggregateStatisticsRequest(_Base):
     """Request body for ``POST /cohort/statistics``.
@@ -378,6 +441,10 @@ class AggregateStatisticsRequest(_Base):
         producing a plausible-looking mean. A cohort's own ``value_range`` is
         intersected with this one for that cohort. Omitted when the query set no
         global bounds.
+    :param or_window: Anchor windows on OR events instead of admissions; see
+        :class:`OrWindow`. Each entry is then one OR case rather than one
+        admission. A cohort's own ``or_window`` overrides this one. Omitted for
+        admission-anchored queries.
     """
 
     cohorts: list[CohortInput]
@@ -386,6 +453,7 @@ class AggregateStatisticsRequest(_Base):
     observation_window: PositiveInt | Literal["all_time"]
     availability_threshold: float = 0.80
     value_range: ValueRangeMap | None = None
+    or_window: OrWindow | None = None
 
 class ExclusionRecord(_Base):
     """One excluded (patient, admission) entry from the statistics pipeline.
@@ -437,6 +505,8 @@ class PatientResult(_Base):
         ``None`` when unknown or not returned.
     :param location: Encounter location for this admission, e.g. ``"ICU"`` or
         ``"OR"``. ``None`` when unknown or not returned.
+    :param or_case: Set only for OR-event queries: which OR case and window
+        this result was measured over.
     """
 
     mrn: str
@@ -445,6 +515,35 @@ class PatientResult(_Base):
     sex: str | None = None
     age_months: int | None = None
     location: str | None = None
+    or_case: "OrCaseInfo | None" = None
+
+
+class OrCaseInfo(_Base):
+    """Where an OR-event result came from, for the records table.
+
+    :param device_id: The OR device the case was recorded on.
+    :param encounter_start_ns: Start of the OR ``device_patient`` stay; with
+        ``device_id`` and the MRN it identifies the case.
+    :param window_start_ns: Window start after clipping to the stay.
+    :param window_end_ns: Window end after clipping to the stay.
+    :param requested_ns: Window length asked for; ``None`` for a span or
+        ``"all_time"``.
+    :param truncated: ``True`` when clipping to the stay shortened the window.
+    :param boundaries_observed: For each event boundary the window was built
+        from, in order, whether the OR feed recorded it (``False`` = inferred).
+    """
+
+    device_id: int
+    encounter_start_ns: int
+    window_start_ns: int
+    window_end_ns: int
+    requested_ns: int | None = None
+    truncated: bool = False
+    boundaries_observed: list[bool]
+
+
+# PatientResult names OrCaseInfo before it is defined.
+PatientResult.model_rebuild()
 
 class CohortStatistics(_Base):
     """Statistics result for one cohort.

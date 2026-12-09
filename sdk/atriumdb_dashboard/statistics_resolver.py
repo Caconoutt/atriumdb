@@ -30,6 +30,10 @@ Processing pipeline per cohort:
   3c. Availability check via ``sdk.get_interval_array``
   3d. Value extraction via ``sdk.get_data`` + NaN removal + per-patient mean
 
+OR-event cohorts (``request.or_window`` set) replace stage 3b: each entry is
+one OR case, and its window comes from :mod:`atriumdb_dashboard.or_events`,
+clipped to the OR stay. Stages 3c/3d then run unchanged over that window.
+
 Stages 3a, 3b (anchor and window), the value-range resolution and the demographics lookup are shared
 with the time-series endpoint and live in :mod:`atriumdb_dashboard.pipeline`.
 Stage 3c/3d stay here: the whole-window availability gate is exactly what S3
@@ -43,10 +47,23 @@ results can be audited without re-running. All log lines are prefixed with
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from atriumdb_dashboard.or_events import (
+    AnchorWindow,
+    ORCase,
+    ORExclusionReason,
+    ORLabelSource,
+    ORWindow,
+    SdkLabelSource,
+    SpanWindow,
+    WindowSpec,
+    resolve_or_windows,
+    validate_spec,
+)
 from atriumdb_dashboard.pipeline import (
     compute_observation_window,
     fetch_demographics,
@@ -58,12 +75,15 @@ from atriumdb_dashboard.pipeline import (
     usable_mask,
 )
 from atriumdb_dashboard.schemas import (
+    Admission,
     AggregateStatisticsRequest,
     AggregateStatisticsResponse,
     CohortInput,
     CohortStatistics,
     ExclusionReason,
     ExclusionRecord,
+    OrCaseInfo,
+    OrWindow,
     PatientResult,
     ValueRange,
 )
@@ -86,6 +106,7 @@ def compute_aggregate_statistics(
     sdk: "AtriumSDK",
     request: AggregateStatisticsRequest,
     request_id: str,
+    or_label_source: ORLabelSource | None = None,
 ) -> AggregateStatisticsResponse:
     """Compute per-cohort per-patient mean signal values.
 
@@ -102,10 +123,14 @@ def compute_aggregate_statistics(
     :param request: Parsed :class:`~atriumdb_dashboard.schemas.AggregateStatisticsRequest`.
     :param request_id: Correlation ID prepended to every log and exclusion record
         for this request.
+    :param or_label_source: Where OR labels come from when ``request.or_window``
+        is set. Defaults to :class:`~atriumdb_dashboard.or_events.SdkLabelSource`
+        over ``sdk``; tests pass an ``InMemoryLabelSource``.
     :return: :class:`~atriumdb_dashboard.schemas.AggregateStatisticsResponse`
         with one :class:`~atriumdb_dashboard.schemas.CohortStatistics` per input cohort.
-    :raises ValueError: If ``request_id`` is missing or empty, or if the requested
-        measure does not exist in the dataset.
+    :raises ValueError: If ``request_id`` is missing or empty, if the requested
+        measure does not exist in the dataset, or if ``or_window`` names an
+        unknown OR event.
     """
     if not request_id:
         _LOGGER.error(
@@ -116,9 +141,26 @@ def compute_aggregate_statistics(
 
     measure_id = resolve_measure_id(sdk, request.measure, request_id)
 
+    # A cohort's own or_window wins over the request's. Every spec is
+    # validated up front so an unknown event key is a 422, not every case
+    # excluded.
+    or_windows = [cohort.or_window or request.or_window for cohort in request.cohorts]
+    or_specs = [
+        None if ow is None else _or_window_spec(ow, request.observation_window)
+        for ow in or_windows
+    ]
+    for spec in or_specs:
+        if spec is not None:
+            validate_spec(spec)
+    if or_label_source is None and any(or_specs):
+        or_label_source = SdkLabelSource(sdk)
+
     cohort_results: list[CohortStatistics] = [
-        _process_cohort(sdk, cohort, measure_id, request, request_id)
-        for cohort in request.cohorts
+        _process_cohort(
+            sdk, cohort, measure_id, request, request_id,
+            or_window, or_spec, or_label_source,
+        )
+        for cohort, or_window, or_spec in zip(request.cohorts, or_windows, or_specs)
     ]
 
     _LOGGER.debug(
@@ -138,6 +180,9 @@ def _process_cohort(
     measure_id: int,
     request: AggregateStatisticsRequest,
     request_id: str,
+    or_window: OrWindow | None = None,
+    or_spec: WindowSpec | None = None,
+    or_label_source: ORLabelSource | None = None,
 ) -> CohortStatistics:
     """Process one cohort through the full pipeline and return its statistics."""
     cohort_id = cohort.id
@@ -153,6 +198,22 @@ def _process_cohort(
     n_patients = len(mrn_to_pid)
     # One mapping lookup for the whole cohort; step 3b anchors from it.
     device_mappings = fetch_device_mappings(sdk, list(mrn_to_pid.values()))
+
+    if or_spec is not None:
+        return _process_or_cohort(
+            sdk=sdk,
+            cohort=cohort,
+            measure_id=measure_id,
+            request=request,
+            request_id=request_id,
+            mrn_to_pid=mrn_to_pid,
+            device_mappings=device_mappings,
+            value_range=value_range,
+            exclusions=exclusions,
+            or_window=or_window,
+            spec=or_spec,
+            label_source=or_label_source,
+        )
 
     # Each (patient, admission) pair is one entry in the pipeline.
     n_visits = sum(
@@ -331,6 +392,254 @@ def _process_cohort(
         n_excluded=n_excluded,
         patient_results=patient_results,
         exclusions=exclusions,
+    )
+
+
+# ---------------------------------------------------------------------------
+# OR-event cohorts
+# ---------------------------------------------------------------------------
+
+#: Case-level OR exclusions -> the response's exclusion reasons.
+_OR_REASONS: dict[ORExclusionReason, ExclusionReason] = {
+    ORExclusionReason.EVENT_ABSENT: ExclusionReason.OR_EVENT_ABSENT,
+    ORExclusionReason.ANCHOR_INFERRED: ExclusionReason.OR_ANCHOR_INFERRED,
+    ORExclusionReason.SPAN_OUT_OF_ORDER: ExclusionReason.OR_SPAN_OUT_OF_ORDER,
+    ORExclusionReason.WINDOW_TRUNCATED: ExclusionReason.OR_WINDOW_TRUNCATED,
+    ORExclusionReason.OPEN_ENCOUNTER: ExclusionReason.OR_OPEN_ENCOUNTER,
+}
+
+
+def _or_window_spec(
+    or_window: OrWindow, observation_window: int | str
+) -> WindowSpec:
+    """Translate an ``or_window`` into an ``or_events`` spec."""
+    if or_window.anchor_event is not None:
+        return AnchorWindow(or_window.anchor_event, observation_window)
+    return SpanWindow(or_window.from_event, or_window.to_event)
+
+
+def _admission_for_case(case: ORCase, admissions: list[Admission]) -> Admission | None:
+    """The cohort admission whose stay overlaps this OR case, if any.
+
+    A case outside every admission falls outside the cohort's date range or
+    location filter and is not an entry of this cohort.
+    """
+    for admission in admissions:
+        if case.encounter_end_ns is not None and case.encounter_end_ns <= admission.admission_ns:
+            continue
+        if admission.discharge_ns is not None and case.encounter_start_ns >= admission.discharge_ns:
+            continue
+        return admission
+    return None
+
+
+def _process_or_cohort(
+    sdk: "AtriumSDK",
+    cohort: CohortInput,
+    measure_id: int,
+    request: AggregateStatisticsRequest,
+    request_id: str,
+    mrn_to_pid: dict[str, int],
+    device_mappings: dict[int, list[tuple[int, int, int | None]]],
+    value_range: ValueRange | None,
+    exclusions: list[ExclusionRecord],
+    or_window: OrWindow,
+    spec: WindowSpec,
+    label_source: ORLabelSource,
+) -> CohortStatistics:
+    """Statistics for a cohort whose windows are anchored on OR events.
+
+    Each entry is one OR case — a ``device_patient`` stay on an OR device
+    holding OR labels — attached to the cohort admission it overlaps. An
+    admission with no OR case is one entry, excluded as ``or_event_absent``.
+    Windows come from :func:`~atriumdb_dashboard.or_events.resolve_or_windows`
+    (clipped to the stay), then pass through the same availability gate and
+    value extraction as admission-anchored entries.
+    """
+    cohort_id = cohort.id
+    patient_results: list[PatientResult] = []
+
+    patients = {
+        mrn_to_pid[p.mrn]: p for p in cohort.patients if p.mrn in mrn_to_pid
+    }
+    all_admissions = [a for p in patients.values() for a in p.admissions]
+
+    if all_admissions:
+        now_ns = time.time_ns()
+        fetch_start = min(a.admission_ns for a in all_admissions)
+        fetch_end = max(
+            a.discharge_ns if a.discharge_ns is not None else now_ns
+            for a in all_admissions
+        )
+        included, excluded_cases, unplaced = resolve_or_windows(
+            label_source,
+            device_mappings,
+            list(patients),
+            fetch_start,
+            fetch_end,
+            spec,
+            include_inferred=or_window.include_inferred,
+            min_window_fraction=or_window.min_window_fraction,
+        )
+    else:
+        included, excluded_cases, unplaced = [], [], []
+
+    for lab in unplaced:
+        # No MRN-level entry to attach these to; logged for audit only.
+        _EXCLUSION_LOGGER.warning(
+            "[%s] [OR LABEL UNPLACED] cohort_id=%s label=%s device_id=%s "
+            "patient_id=%s start_ns=%s reason=%s",
+            request_id, cohort_id, lab.label.label_name, lab.label.device_id,
+            lab.label.patient_id, lab.label.start_ns, lab.reason.value,
+        )
+
+    outcomes: list[tuple[ORCase, ORWindow | ExclusionReason]] = [
+        (case, window) for case, window in included
+    ] + [
+        (case, _OR_REASONS[result.reason]) for case, result in excluded_cases
+    ]
+    outcomes.sort(key=lambda item: item[0].key)
+
+    n_visits = 0
+    admissions_with_case: set[tuple[int, int]] = set()
+
+    for case, outcome in outcomes:
+        patient = patients[case.patient_id]
+        admission = _admission_for_case(case, patient.admissions)
+        if admission is None:
+            continue
+        n_visits += 1
+        admissions_with_case.add((case.patient_id, admission.admission_ns))
+        mrn = patient.mrn
+        patient_id = case.patient_id
+
+        if isinstance(outcome, ExclusionReason):
+            exclusions.append(_make_exclusion(
+                request_id=request_id,
+                cohort_id=cohort_id,
+                mrn=mrn,
+                patient_id=patient_id,
+                reason=outcome,
+                admission_ns=admission.admission_ns,
+            ))
+            continue
+
+        window = outcome
+        mean, reason, availability = _measure_window(
+            sdk, measure_id, patient_id, window.start_ns, window.end_ns,
+            value_range, request.availability_threshold, request_id,
+        )
+        if reason is not None:
+            exclusions.append(_make_exclusion(
+                request_id=request_id,
+                cohort_id=cohort_id,
+                mrn=mrn,
+                patient_id=patient_id,
+                reason=reason,
+                admission_ns=admission.admission_ns,
+                window=(window.start_ns, window.end_ns),
+                availability=availability,
+            ))
+            continue
+
+        sex, age_months = fetch_demographics(
+            sdk=sdk,
+            patient_id=patient_id,
+            mrn=mrn,
+            admission_ns=admission.admission_ns,
+            request_id=request_id,
+        )
+        patient_results.append(PatientResult(
+            mrn=mrn,
+            admission_ns=admission.admission_ns,
+            mean=mean,
+            sex=sex,
+            age_months=age_months,
+            location=admission.location,
+            or_case=OrCaseInfo(
+                device_id=case.device_id,
+                encounter_start_ns=case.encounter_start_ns,
+                window_start_ns=window.start_ns,
+                window_end_ns=window.end_ns,
+                requested_ns=window.requested_ns,
+                truncated=window.truncated,
+                boundaries_observed=[b.observed for b in window.boundaries],
+            ),
+        ))
+
+    for patient_id, patient in patients.items():
+        for admission in patient.admissions:
+            if (patient_id, admission.admission_ns) in admissions_with_case:
+                continue
+            n_visits += 1
+            exclusions.append(_make_exclusion(
+                request_id=request_id,
+                cohort_id=cohort_id,
+                mrn=patient.mrn,
+                patient_id=patient_id,
+                reason=ExclusionReason.OR_EVENT_ABSENT,
+                admission_ns=admission.admission_ns,
+            ))
+
+    _LOGGER.debug(
+        "[%s] Cohort %s (OR): %d included, %d excluded of %d entries (%d distinct patients).",
+        request_id, cohort_id, len(patient_results), len(exclusions), n_visits,
+        len(mrn_to_pid),
+    )
+    return CohortStatistics(
+        cohort_id=cohort_id,
+        n_patients=len(mrn_to_pid),
+        n_visits=n_visits,
+        n_included=len(patient_results),
+        n_excluded=len(exclusions),
+        patient_results=patient_results,
+        exclusions=exclusions,
+    )
+
+
+def _measure_window(
+    sdk: "AtriumSDK",
+    measure_id: int,
+    patient_id: int,
+    window_start_ns: int,
+    window_end_ns: int,
+    value_range: ValueRange | None,
+    availability_threshold: float,
+    request_id: str,
+) -> tuple[float | None, ExclusionReason | None, float | None]:
+    """Stages 3c + 3d over one already-resolved window.
+
+    Same availability gate and value extraction the admission path applies
+    inline; returns ``(mean, None, None)`` or ``(None, reason, availability)``.
+    """
+    interval_arr = sdk.get_interval_array(
+        measure_id=measure_id,
+        patient_id=patient_id,
+        start=window_start_ns,
+        end=window_end_ns,
+    )
+    if interval_arr is None or len(interval_arr) == 0:
+        covered_ns = 0
+    else:
+        covered_ns = int(np.sum(interval_arr[:, 1] - interval_arr[:, 0]))
+    availability = covered_ns / (window_end_ns - window_start_ns)
+    _LOGGER.debug(
+        "[%s] Statistics (OR) get_interval_array measure_id=%s patient_id=%s "
+        "window=[%s, %s] covered_ns=%s availability=%.4f",
+        request_id, measure_id, patient_id, window_start_ns, window_end_ns,
+        covered_ns, availability,
+    )
+    if availability < availability_threshold:
+        return None, ExclusionReason.BELOW_AVAILABILITY_THRESHOLD, availability
+
+    return _extract_patient_mean(
+        sdk=sdk,
+        measure_id=measure_id,
+        patient_id=patient_id,
+        window_start_ns=window_start_ns,
+        window_end_ns=window_end_ns,
+        value_range=value_range,
+        availability_threshold=availability_threshold,
     )
 
 

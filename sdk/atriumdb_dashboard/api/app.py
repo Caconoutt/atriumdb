@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from atriumdb_dashboard.api.cohort_endpoints import router as cohort_router
 from atriumdb_dashboard.api.measures_endpoints import router as measures_router
+from atriumdb_dashboard.api.or_events_endpoints import router as or_events_router
 from atriumdb_dashboard.api.statistics_endpoints import router as statistics_router
 from atriumdb_dashboard.api.timeseries_endpoints import router as timeseries_router
 
@@ -102,6 +103,8 @@ def mount_dashboard(
     _mount_router(app, cohort_router, cohort_prefix)
     _mount_router(app, statistics_router, cohort_prefix)
     _mount_router(app, timeseries_router, cohort_prefix)
+    # GET /cohorts/or-events: the OR events a window can be anchored on.
+    _mount_router(app, or_events_router, cohort_prefix)
     _mount_router(app, measures_router, measures_prefix)
     return app
 
